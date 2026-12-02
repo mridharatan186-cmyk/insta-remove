@@ -9,6 +9,7 @@ import random
 import select
 import shutil
 import socket
+import string
 import subprocess
 import threading
 import urllib.parse
@@ -16,6 +17,9 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+_RECENT_IP_LOCK = threading.Lock()
+_RECENT_IPS: list[str] = []
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,11 @@ def parse_proxy_string(raw: str) -> Optional[ProxyConfig]:
     if not text:
         return None
 
+    # Support '{rand}' in rotating proxy usernames so every browser gets a fresh sticky session IP.
+    if "{rand}" in text:
+        rand_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
+        text = text.replace("{rand}", rand_id)
+
     if "://" in text or "@" in text:
         if "://" not in text:
             text = f"http://{text}"
@@ -72,11 +81,36 @@ def parse_proxy_string(raw: str) -> Optional[ProxyConfig]:
     return None
 
 
+def parse_proxy_pool(raw: str, exclude_labels: Optional[set[str]] = None) -> Optional[ProxyConfig]:
+    """Pick a random proxy from one or multiple proxies separated by ',', ';', or newline."""
+    tokens = [t.strip() for t in raw.replace(";", "\n").replace(",", "\n").splitlines() if t.strip()]
+    if not tokens:
+        return None
+    excluded = exclude_labels or set()
+    configs = [cfg for tok in tokens if (cfg := parse_proxy_string(tok)) is not None]
+    if not configs:
+        return None
+    fresh = [c for c in configs if c.label not in excluded]
+    return random.choice(fresh or configs)
+
+
+def _record_used_ip(label: str) -> None:
+    with _RECENT_IP_LOCK:
+        _RECENT_IPS.append(label)
+        if len(_RECENT_IPS) > 40:
+            del _RECENT_IPS[:-40]
+
+
+def _get_recent_ips() -> set[str]:
+    with _RECENT_IP_LOCK:
+        return set(_RECENT_IPS)
+
+
 def fetch_free_vpn_proxy(
     region: str = "Auto",
     exclude_labels: Optional[set[str]] = None,
 ) -> Optional[ProxyConfig]:
-    """Fetch and verify a random working free HTTP proxy for the requested region."""
+    """Fetch and verify a fresh random working proxy (never reusing recent IPs)."""
     country_map = {
         "Auto": "all",
         "US": "US",
@@ -92,27 +126,29 @@ def fetch_free_vpn_proxy(
     urls = [
         f"https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=4000&country={cc}&ssl=yes&anonymity=all",
         "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=4000&country=all&ssl=yes",
+        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
     ]
     candidates: list[ProxyConfig] = []
-    excluded = exclude_labels or set()
+    excluded = set(exclude_labels or set()) | _get_recent_ips()
     for url in urls:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "MetaAITool/1.0"})
             with urllib.request.urlopen(req, timeout=6.0) as resp:
                 lines = resp.read().decode("utf-8", errors="replace").splitlines()
-            for line in lines[:80]:
+            for line in lines[:120]:
                 cfg = parse_proxy_string(line)
                 if cfg is not None and cfg.label not in excluded:
                     candidates.append(cfg)
-            if candidates:
+            if len(candidates) >= 25:
                 break
         except Exception:
             continue
 
     random.shuffle(candidates)
-    for cfg in candidates[:25]:
+    for cfg in candidates[:30]:
         try:
             with socket.create_connection((cfg.host, cfg.port), timeout=2.0):
+                _record_used_ip(cfg.label)
                 return cfg
         except Exception:
             continue

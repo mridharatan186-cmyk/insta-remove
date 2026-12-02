@@ -17,7 +17,7 @@ from meta_ai_tool.credentials import generate_totp_code
 from meta_ai_tool.network_proxy import (
     ToggleableProxyBridge,
     fetch_free_vpn_proxy,
-    parse_proxy_string,
+    parse_proxy_pool,
     resolve_warp_browser_proxy,
 )
 
@@ -157,7 +157,7 @@ class MetaAISession:
         net_mode = self.config.network_mode.strip().lower()
         if net_mode in {"proxy", "vpn", "warp"}:
             if net_mode == "proxy":
-                upstream = parse_proxy_string(self.config.proxy)
+                upstream = parse_proxy_pool(self.config.proxy)
             elif net_mode == "vpn":
                 upstream = fetch_free_vpn_proxy(self.config.vpn_region)
             else:
@@ -347,6 +347,8 @@ class MetaAISession:
             new_up = resolve_warp_browser_proxy(exclude_labels=used_labels)
         elif net_mode == "vpn":
             new_up = fetch_free_vpn_proxy(self.config.vpn_region, exclude_labels=used_labels)
+        elif net_mode == "proxy":
+            new_up = parse_proxy_pool(self.config.proxy, exclude_labels=used_labels)
         else:
             return False
         if new_up is None:

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from meta_ai_tool.network_proxy import ToggleableProxyBridge, check_proxy_live, parse_proxy_string
+from meta_ai_tool.network_proxy import (
+    ToggleableProxyBridge,
+    check_proxy_live,
+    parse_proxy_pool,
+    parse_proxy_string,
+)
 
 
 def test_parse_proxy_string_variants() -> None:
@@ -43,3 +48,14 @@ def test_check_proxy_live_validation() -> None:
     ok2, msg2 = check_proxy_live("bad-proxy", network_mode="Proxy")
     assert ok2 is False
     assert "invalid proxy" in msg2.lower()
+
+
+def test_parse_proxy_pool_and_rand_session() -> None:
+    p1 = parse_proxy_string("1.1.1.1:8080:user-{rand}:pass")
+    p2 = parse_proxy_string("1.1.1.1:8080:user-{rand}:pass")
+    assert p1 is not None and p2 is not None
+    assert p1.username != p2.username
+
+    chosen = parse_proxy_pool("1.1.1.1:8000, 2.2.2.2:8000", exclude_labels={"1.1.1.1:8000"})
+    assert chosen is not None
+    assert chosen.label == "2.2.2.2:8000"

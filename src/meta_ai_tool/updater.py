@@ -127,16 +127,23 @@ def download_and_apply_update(
     except Exception as exc:
         return False, f"Download failed: {exc}"
 
-    if new_exe.stat().st_size < 1_000_000:
+    with new_exe.open("rb") as chk:
+        magic = chk.read(2)
+    if new_exe.stat().st_size < 1_000_000 or magic != b"MZ":
         try:
             new_exe.unlink(missing_ok=True)
         except Exception:
             pass
-        return False, "Downloaded file is invalid or too small."
+        return False, "Downloaded file is invalid or not a valid EXE."
 
     bat_path = Path(tempfile.gettempdir()) / "meta_ai_apply_update.bat"
     bat_content = (
         "@echo off\r\n"
+        "set _MEIPASS=\r\n"
+        "set _MEIPASS2=\r\n"
+        "set _PYI_APPLICATION_HOME_DIR=\r\n"
+        "set _PYI_PARENT_PROCESS_LEVEL=\r\n"
+        "set _PYI_ARCHIVE_FILE=\r\n"
         "timeout /t 2 /nobreak >nul\r\n"
         f':retry\r\nmove /y "{new_exe}" "{current_exe}" >nul 2>&1\r\n'
         "if errorlevel 1 (\r\n"
@@ -148,9 +155,20 @@ def download_and_apply_update(
     )
     bat_path.write_text(bat_content, encoding="utf-8")
 
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("_MEI") and not k.startswith("_PYI_")
+    }
+    if "PATH" in clean_env:
+        clean_env["PATH"] = os.pathsep.join(
+            p for p in clean_env["PATH"].split(os.pathsep) if "_MEI" not in p
+        )
+
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(
         ["cmd.exe", "/c", str(bat_path)],
+        env=clean_env,
         creationflags=creationflags,
         close_fds=True,
     )
