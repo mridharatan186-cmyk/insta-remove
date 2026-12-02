@@ -176,7 +176,7 @@ def open(
             if password:
                 session.submit_password(password)
 
-            if session.last_error in {"Account not found", "Rate limit: Try again later"}:
+            if session.last_error in {"Account not found", "Rate limit: Try again later", "No password option"}:
                 err_label = session.last_error
                 console.print(f"[red]Status: Error - {err_label}[/red]")
                 csv_path = append_result_csv(

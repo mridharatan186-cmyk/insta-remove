@@ -484,6 +484,11 @@ class MetaAISession:
             (*pw_candidates, *enter_pw_instead, *not_found_candidates, *rate_limit_candidates),
             timeout_ms,
         )
+        if first_seen is None and self._page_has_any_text("check your sms messages", "resend code"):
+            if self._wait_first_visible(enter_pw_instead, 600) is None:
+                self.last_error = "No password option"
+                self.logger.warning("SMS-only verification (no password option); skipping this number.")
+                return False
         for _retry in range(3):
             if first_seen not in rate_limit_candidates:
                 break
@@ -547,7 +552,8 @@ class MetaAISession:
 
         pw_box = first_seen
         if pw_box is None:
-            self.logger.debug("Password input not visible; skipping.")
+            self.last_error = "No password option"
+            self.logger.warning("No password login option available; skipping this number.")
             return False
 
         pw_box.click()
