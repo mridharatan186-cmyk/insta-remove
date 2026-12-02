@@ -322,6 +322,7 @@ class MetaAISession:
         value = identifier.strip()
         if not value:
             return False
+        self._last_identifier = value
 
         input_candidates = (
             self.page.get_by_label("Mobile number or email address", exact=False).first,
@@ -404,6 +405,9 @@ class MetaAISession:
             new_up = parse_proxy_pool(self.config.proxy, exclude_labels=used_labels)
         else:
             return False
+        if net_mode == "proxy+warp" and find_warp_cli():
+            self._show_browser_toast("WARP Reconnecting (New IP)...", "#0284C7")
+            warp_reconnect()
         if new_up is None:
             return False
         used_labels.add(new_up.label)
@@ -496,19 +500,27 @@ class MetaAISession:
                 except Exception:
                     pass
             self._rotate_proxy_ip(used_ips)
-            self.page.wait_for_timeout(2_000)
-            cont_btn = self._wait_first_visible(
-                (
-                    self.page.get_by_role("button", name="Continue").last,
-                    self.page.locator('button:has-text("Continue"), [role="button"]:has-text("Continue")').last,
-                ),
-                3_000,
-            )
-            if cont_btn is not None:
-                try:
-                    cont_btn.click()
-                except Exception:
-                    pass
+            self.page.wait_for_timeout(1_200)
+            last_id = getattr(self, "_last_identifier", "")
+            if last_id:
+                self.logger.info("Refreshing auth.meta.com with new IP and retrying same number...")
+                self.navigate()
+                self.accept_cookies_if_shown(timeout_ms=400)
+                self.click_use_mobile_or_email()
+                self.submit_mobile_or_email(last_id)
+            else:
+                cont_btn = self._wait_first_visible(
+                    (
+                        self.page.get_by_role("button", name="Continue").last,
+                        self.page.locator('button:has-text("Continue"), [role="button"]:has-text("Continue")').last,
+                    ),
+                    3_000,
+                )
+                if cont_btn is not None:
+                    try:
+                        cont_btn.click()
+                    except Exception:
+                        pass
             first_seen = self._wait_first_visible(
                 (*pw_candidates, *enter_pw_instead, *not_found_candidates, *rate_limit_candidates),
                 8_000,
