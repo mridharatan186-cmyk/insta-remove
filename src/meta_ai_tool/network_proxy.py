@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import random
 import select
 import shutil
 import socket
@@ -71,8 +72,11 @@ def parse_proxy_string(raw: str) -> Optional[ProxyConfig]:
     return None
 
 
-def fetch_free_vpn_proxy(region: str = "Auto") -> Optional[ProxyConfig]:
-    """Fetch and verify a working free HTTP proxy for the requested country/region."""
+def fetch_free_vpn_proxy(
+    region: str = "Auto",
+    exclude_labels: Optional[set[str]] = None,
+) -> Optional[ProxyConfig]:
+    """Fetch and verify a random working free HTTP proxy for the requested region."""
     country_map = {
         "Auto": "all",
         "US": "US",
@@ -90,21 +94,23 @@ def fetch_free_vpn_proxy(region: str = "Auto") -> Optional[ProxyConfig]:
         "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=4000&country=all&ssl=yes",
     ]
     candidates: list[ProxyConfig] = []
+    excluded = exclude_labels or set()
     for url in urls:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "MetaAITool/1.0"})
             with urllib.request.urlopen(req, timeout=6.0) as resp:
                 lines = resp.read().decode("utf-8", errors="replace").splitlines()
-            for line in lines[:40]:
+            for line in lines[:80]:
                 cfg = parse_proxy_string(line)
-                if cfg is not None:
+                if cfg is not None and cfg.label not in excluded:
                     candidates.append(cfg)
             if candidates:
                 break
         except Exception:
             continue
 
-    for cfg in candidates[:20]:
+    random.shuffle(candidates)
+    for cfg in candidates[:25]:
         try:
             with socket.create_connection((cfg.host, cfg.port), timeout=2.0):
                 return cfg
@@ -125,19 +131,23 @@ def find_warp_cli() -> Optional[str]:
     return None
 
 
-def resolve_warp_browser_proxy() -> Optional[ProxyConfig]:
+def resolve_warp_browser_proxy(exclude_labels: Optional[set[str]] = None) -> Optional[ProxyConfig]:
     """Return a per-browser WARP/proxy endpoint without toggling the global PC WARP app.
 
     Checks Cloudflare WARP's local SOCKS5 proxy port (127.0.0.1:40000) first;
-    if unavailable, falls back to a verified public proxy so the browser still gets an isolated IP.
+    if unavailable (or excluded for rotation), picks a random verified proxy.
     """
+    excluded = exclude_labels or set()
     for port in (40000, 1080):
+        label = f"127.0.0.1:{port}"
+        if label in excluded:
+            continue
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.6):
                 return ProxyConfig(host="127.0.0.1", port=port, scheme="socks5")
         except Exception:
             continue
-    return fetch_free_vpn_proxy("Auto")
+    return fetch_free_vpn_proxy("Auto", exclude_labels=excluded)
 
 
 class ToggleableProxyBridge:

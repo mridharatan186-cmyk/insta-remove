@@ -134,7 +134,6 @@ class MetaAISession:
 
         self._playwright = sync_playwright().start()
         launch_args = [
-            "--disable-blink-features=AutomationControlled",
             "--disable-infobars",
         ]
         if self.config.win_rect:
@@ -312,31 +311,53 @@ class MetaAISession:
             self.logger.info("%s enabled for number Continue (%s).", mode_label, self._proxy_bridge.upstream.label)
 
         clicked = False
-        try:
-            continue_candidates = (
-                self.page.get_by_role("button", name="Continue").first,
-                self.page.locator('button:has-text("Continue"), [role="button"]:has-text("Continue")').first,
-            )
-            for btn in continue_candidates:
-                try:
-                    btn.wait_for(state="visible", timeout=3_000)
-                    btn.click()
-                    self.logger.info("Clicked 'Continue'.")
-                    clicked = True
-                    self.page.wait_for_timeout(1_800)
-                    break
-                except PlaywrightTimeoutError:
-                    continue
-        finally:
-            if self._proxy_bridge is not None and self._proxy_bridge.proxy_enabled:
-                self._proxy_bridge.proxy_enabled = False
-                mode_label = "WARP" if net_mode == "warp" else "Proxy"
-                self._show_browser_toast(f"{mode_label} Stopped (Direct)", "#DC2626")
-                self.logger.info("%s disabled after number Continue.", mode_label)
+        continue_candidates = (
+            self.page.get_by_role("button", name="Continue").first,
+            self.page.locator('button:has-text("Continue"), [role="button"]:has-text("Continue")').first,
+        )
+        for btn in continue_candidates:
+            try:
+                btn.wait_for(state="visible", timeout=3_000)
+                btn.click()
+                self.logger.info("Clicked 'Continue'.")
+                clicked = True
+                break
+            except PlaywrightTimeoutError:
+                continue
 
         if not clicked:
+            self._disable_proxy_after_number_step(net_mode)
             self.logger.debug("'Continue' button not clickable; skipping.")
         return clicked
+
+    def _disable_proxy_after_number_step(self, net_mode: str = "") -> None:
+        if self._proxy_bridge is not None and self._proxy_bridge.proxy_enabled:
+            self._proxy_bridge.proxy_enabled = False
+            mode = (net_mode or self.config.network_mode).strip().lower()
+            mode_label = "WARP" if mode == "warp" else "Proxy"
+            self._show_browser_toast(f"{mode_label} Stopped (Direct)", "#DC2626")
+            self.logger.info("%s disabled after passing number step.", mode_label)
+
+    def _rotate_proxy_ip(self, used_labels: set[str]) -> bool:
+        """Switch the active proxy bridge to a fresh IP when rate-limited."""
+        if self._proxy_bridge is None:
+            return False
+        net_mode = self.config.network_mode.strip().lower()
+        if net_mode == "warp":
+            new_up = resolve_warp_browser_proxy(exclude_labels=used_labels)
+        elif net_mode == "vpn":
+            new_up = fetch_free_vpn_proxy(self.config.vpn_region, exclude_labels=used_labels)
+        else:
+            return False
+        if new_up is None:
+            return False
+        used_labels.add(new_up.label)
+        self._proxy_bridge.upstream = new_up
+        self._proxy_bridge.proxy_enabled = True
+        mode_label = "WARP" if net_mode == "warp" else "Proxy"
+        self._show_browser_toast(f"{mode_label} New IP: {new_up.label}", "#0284C7")
+        self.logger.info("Rotated %s to new IP: %s", mode_label, new_up.label)
+        return True
 
     def _show_browser_toast(self, message: str, bg_color: str = "#059669") -> None:
         """Render a brief non-blocking status toast inside the browser window."""
@@ -395,12 +416,17 @@ class MetaAISession:
             self.page.get_by_text("Try again later", exact=False).first,
             self.page.get_by_text("too many codes", exact=False).first,
         )
+        used_ips: set[str] = set()
+        if self._proxy_bridge is not None and self._proxy_bridge.upstream is not None:
+            used_ips.add(self._proxy_bridge.upstream.label)
+
         first_seen = self._wait_first_visible(
             (*pw_candidates, *enter_pw_instead, *not_found_candidates, *rate_limit_candidates),
             timeout_ms,
         )
-        if first_seen in rate_limit_candidates:
-            # Dismiss 'Try again later' once, wait 3s, and retry Continue once.
+        for _retry in range(3):
+            if first_seen not in rate_limit_candidates:
+                break
             ok_btn = self._wait_first_visible(
                 (
                     self.page.get_by_role("button", name="OK", exact=True).last,
@@ -413,7 +439,8 @@ class MetaAISession:
                     ok_btn.click()
                 except Exception:
                     pass
-            self.page.wait_for_timeout(3_000)
+            self._rotate_proxy_ip(used_ips)
+            self.page.wait_for_timeout(2_000)
             cont_btn = self._wait_first_visible(
                 (
                     self.page.get_by_role("button", name="Continue").last,
@@ -430,10 +457,15 @@ class MetaAISession:
                 (*pw_candidates, *enter_pw_instead, *not_found_candidates, *rate_limit_candidates),
                 8_000,
             )
-            if first_seen in rate_limit_candidates:
-                self.last_error = "Rate limit: Try again later"
-                self.logger.warning("Rate limited by Meta ('Try again later').")
-                return False
+
+        if first_seen in rate_limit_candidates:
+            self._disable_proxy_after_number_step()
+            self.last_error = "Rate limit: Try again later"
+            self.logger.warning("Rate limited by Meta ('Try again later') after IP retries.")
+            return False
+
+        # Number step succeeded or account not found -> turn off proxy for remaining pages.
+        self._disable_proxy_after_number_step()
 
         if first_seen in not_found_candidates:
             self.last_error = "Account not found"

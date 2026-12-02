@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -52,6 +53,9 @@ class MetaAILauncherUI:
         self._account_index: int = 0
         self._run_status_override: Optional[tuple[str, str]] = None
         self._ui_queue: queue.Queue[tuple[Any, ...]] = queue.Queue()
+        self._status_queue: queue.Queue[tuple[Any, ...]] = queue.Queue()
+        self._run_started_at: Optional[float] = None
+        self._run_timer_active: bool = False
 
         self._configure_ttk_styles()
         self._build_ui()
@@ -121,6 +125,15 @@ class MetaAILauncherUI:
             bg=bg,
         )
         self.queue_summary_label.pack(side=tk.LEFT, padx=(18, 0))
+
+        self.run_time_label = tk.Label(
+            header,
+            text="Run Time: 00:00:00",
+            font=("Consolas", 9, "bold"),
+            fg="#38BDF8",
+            bg=bg,
+        )
+        self.run_time_label.pack(side=tk.LEFT, padx=(16, 0))
 
         self.status_badge = tk.Label(
             header,
@@ -940,26 +953,40 @@ class MetaAILauncherUI:
         return args
 
     def _drain_ui_queue(self) -> None:
-        """Process queued worker UI updates safely on the main thread (even after minimize)."""
-        processed = 0
-        while processed < 100:
+        """Drain all row/badge status updates first, then batch log lines."""
+        while True:
             try:
-                item = self._ui_queue.get_nowait()
+                item = self._status_queue.get_nowait()
             except queue.Empty:
                 break
             kind = item[0]
             if kind == "row":
                 _, idx, status, detail = item
                 self._update_row_state(idx, status, detail)
-            elif kind == "log":
-                _, text = item
-                self._append_log(text)
             elif kind == "badge":
                 _, text, color = item
                 self._run_status_override = (text, color)
                 self.refresh_status()
+
+        processed = 0
+        while processed < 400:
+            try:
+                item = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            kind = item[0]
+            if kind == "log":
+                _, text = item
+                self._append_log(text)
             processed += 1
-        self.root.after(100, self._drain_ui_queue)
+
+        if self._run_timer_active and self._run_started_at is not None:
+            elapsed = max(0, int(time.monotonic() - self._run_started_at))
+            hrs, rem = divmod(elapsed, 3600)
+            mins, secs = divmod(rem, 60)
+            self.run_time_label.configure(text=f"Run Time: {hrs:02d}:{mins:02d}:{secs:02d}")
+
+        self.root.after(80, self._drain_ui_queue)
 
     def _sync_queue_display(self) -> None:
         """Re-sync visible Treeview rows and summary when window is restored from minimize."""
@@ -975,7 +1002,7 @@ class MetaAILauncherUI:
         if self._stop_requested:
             return
         if idx is not None:
-            self._ui_queue.put(("row", idx, "Running", "Opening..."))
+            self._status_queue.put(("row", idx, "Running", "Opening..."))
 
         result_notes: list[str] = []
         if getattr(sys, "frozen", False):
@@ -1003,20 +1030,20 @@ class MetaAILauncherUI:
                 if "Status: Error -" in stripped:
                     err_msg = stripped.split("Status: Error -", 1)[1].strip()
                     result_notes.append(f"✗ {err_msg}")
-                    self._ui_queue.put(("badge", f"✗ {err_msg[:30]}", "#DC2626"))
+                    self._status_queue.put(("badge", f"✗ {err_msg[:30]}", "#DC2626"))
                 elif "Insta not found" in stripped:
                     result_notes.append("Insta ✗")
-                    self._ui_queue.put(("badge", "Insta ✗", "#92400E"))
+                    self._status_queue.put(("badge", "Insta ✗", "#92400E"))
                 elif "Insta removed" in stripped:
                     result_notes.append("Insta ✓")
                 elif "Password changed" in stripped:
                     result_notes.append("Pass ✓")
                 elif "Old 2FA OK" in stripped:
                     result_notes.append("Old 2FA ✓")
-                    self._ui_queue.put(("badge", "Old 2FA ✓", "#065F46"))
+                    self._status_queue.put(("badge", "Old 2FA ✓", "#065F46"))
                 elif "New 2FA OK" in stripped:
                     result_notes.append("New 2FA ✓")
-                    self._ui_queue.put(("badge", "New 2FA ✓", "#065F46"))
+                    self._status_queue.put(("badge", "New 2FA ✓", "#065F46"))
                 self._ui_queue.put(("log", f"[{tag}] {stripped}"))
 
             code = proc.wait()
@@ -1027,11 +1054,11 @@ class MetaAILauncherUI:
             if idx is not None:
                 has_error = code != 0 or any(n.startswith("✗") for n in result_notes)
                 final_status = "✗ Error" if has_error else "✓ Done"
-                self._ui_queue.put(("row", idx, final_status, summary))
+                self._status_queue.put(("row", idx, final_status, summary))
             self._ui_queue.put(("log", f"[{tag}] Finished (code {code})"))
         except Exception as exc:
             if idx is not None:
-                self._ui_queue.put(("row", idx, "✗ Error", str(exc)[:30]))
+                self._status_queue.put(("row", idx, "✗ Error", str(exc)[:30]))
             self._ui_queue.put(("log", f"[{tag}] [Error] {exc}"))
 
     def start_browser(self) -> None:
@@ -1049,6 +1076,8 @@ class MetaAILauncherUI:
 
         args = self._build_open_args(identifier, password, two_fa, auto_close=False)
         self._stop_requested = False
+        self._run_started_at = time.monotonic()
+        self._run_timer_active = True
         self._save_ui_settings()
         self._run_status_override = None
         self._set_running_ui(True)
@@ -1059,6 +1088,7 @@ class MetaAILauncherUI:
             with self._procs_lock:
                 still_running = len(self._active_procs) > 0
             if not still_running:
+                self._run_timer_active = False
                 self.root.after(0, self._set_running_ui, False)
                 self.root.after(0, self.refresh_status)
 
@@ -1080,6 +1110,8 @@ class MetaAILauncherUI:
             threads = 1
 
         self._stop_requested = False
+        self._run_started_at = time.monotonic()
+        self._run_timer_active = True
         self._save_ui_settings()
         self._run_status_override = ("Running Batch", "#1D4ED8")
         self.refresh_status()
@@ -1117,6 +1149,7 @@ class MetaAILauncherUI:
                         pass
 
             self._batch_futures = []
+            self._run_timer_active = False
             self._run_status_override = (
                 ("Stopped", "#92400E") if self._stop_requested else ("Batch Done", "#065F46")
             )
@@ -1132,6 +1165,7 @@ class MetaAILauncherUI:
 
     def stop_process(self) -> None:
         self._stop_requested = True
+        self._run_timer_active = False
         for fut in list(self._batch_futures):
             try:
                 fut.cancel()
