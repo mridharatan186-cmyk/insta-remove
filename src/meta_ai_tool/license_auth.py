@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import platform
+import sys
 import threading
 import tkinter as tk
 import urllib.error
@@ -246,6 +247,15 @@ def run_license_login() -> bool:
     root.geometry("460x300")
     root.resizable(False, False)
     root.configure(bg="#0F172A")
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    ico = base / "meta_ai_tool" / "assets" / "app_icon.ico"
+    if not ico.is_file():
+        ico = Path(__file__).resolve().parent / "assets" / "app_icon.ico"
+    if ico.is_file():
+        try:
+            root.iconbitmap(str(ico))
+        except Exception:
+            pass
 
     card = tk.Frame(root, bg="#1E293B", padx=20, pady=18)
     card.pack(fill=tk.BOTH, expand=True, padx=16, pady=16)

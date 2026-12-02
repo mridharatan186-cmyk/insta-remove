@@ -34,6 +34,19 @@ from meta_ai_tool.updater import (
 )
 
 
+def _apply_window_icon(win: tk.Misc) -> None:
+    """Apply the bundled app_icon.ico to a Tkinter window if available."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    ico = base / "meta_ai_tool" / "assets" / "app_icon.ico"
+    if not ico.is_file():
+        ico = Path(__file__).resolve().parent / "assets" / "app_icon.ico"
+    if ico.is_file():
+        try:
+            win.iconbitmap(str(ico))
+        except Exception:
+            pass
+
+
 class MetaAILauncherUI:
     """Desktop UI with bulk queue, multi-threading, browser selection, Google Sheets & logs."""
 
@@ -43,6 +56,7 @@ class MetaAILauncherUI:
         self.root.geometry("1020x800")
         self.root.minsize(840, 680)
         self.root.configure(bg="#0F172A")
+        _apply_window_icon(self.root)
 
         self._procs_lock = threading.Lock()
         self._active_procs: set[subprocess.Popen[str]] = set()
