@@ -1,0 +1,38 @@
+=========================================================
+        META AI TOOL - MEMBER SETUP & USAGE GUIDE
+=========================================================
+
+1. REQUIREMENTS (PC-te ja thakte hobe)
+---------------------------------------------------------
+- Windows 10 or Windows 11 (64-bit)
+- Internet Connection
+- Browser: Google Chrome, Brave, or Microsoft Edge
+  (No Python installation needed!)
+
+2. HOW TO START & LOGIN
+---------------------------------------------------------
+1) Double-click "Start_Tool.bat" (or "MetaAITool.exe").
+2) A License Login window will open.
+3) Click "Copy HWID" (AGY-XXXX-XXXX-XXXX-XXXX) and send it
+   to your Admin to get your License Key.
+4) Paste your License Key and click "Login".
+   (Your license key is saved automatically for next time.)
+
+3. HOW TO USE THE TOOL
+---------------------------------------------------------
+1) Browser: Select Chrome, Brave, or Edge.
+2) Threads: Set how many browsers to run at once (e.g. 2-5).
+3) New Password: Enter the new password you want to set.
+   (Required before starting!)
+4) Bulk Accounts: Paste accounts one per line:
+     Number|Password|2FA
+   Click "Format & Load" (auto-formats on paste).
+5) Google Sheet (Optional):
+   - Click "Copy Script", paste in Google Sheet ->
+     Extensions -> Apps Script -> Deploy as Web App (Anyone).
+   - Paste the Web App URL, click "Save" and "Test Connection".
+6) Click "▶ Run All (Threaded)" to process all accounts,
+   or "Start Selected" for one account.
+7) Click "Open Excel" anytime to view saved results in
+   exports\meta_results.csv.
+=========================================================

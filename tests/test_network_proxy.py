@@ -1,0 +1,35 @@
+"""Tests for proxy parsing and toggleable local proxy bridge."""
+
+from __future__ import annotations
+
+from meta_ai_tool.network_proxy import ToggleableProxyBridge, parse_proxy_string
+
+
+def test_parse_proxy_string_variants() -> None:
+    p1 = parse_proxy_string("1.2.3.4:8080")
+    assert p1 is not None
+    assert (p1.host, p1.port, p1.username, p1.password) == ("1.2.3.4", 8080, "", "")
+    assert p1.auth_header() is None
+
+    p2 = parse_proxy_string("1.2.3.4:8080:myuser:my:pass")
+    assert p2 is not None
+    assert (p2.host, p2.port, p2.username, p2.password) == ("1.2.3.4", 8080, "myuser", "my:pass")
+    assert p2.auth_header() is not None and p2.auth_header().startswith("Basic ")
+
+    p3 = parse_proxy_string("http://alice:secret@9.8.7.6:3128")
+    assert p3 is not None
+    assert (p3.host, p3.port, p3.username, p3.password) == ("9.8.7.6", 3128, "alice", "secret")
+
+
+def test_toggleable_proxy_bridge_lifecycle() -> None:
+    bridge = ToggleableProxyBridge(parse_proxy_string("127.0.0.1:9999"))
+    port = bridge.start()
+    try:
+        assert port > 0
+        assert bridge.proxy_enabled is False
+        bridge.proxy_enabled = True
+        assert bridge.proxy_enabled is True
+        bridge.proxy_enabled = False
+        assert bridge.proxy_enabled is False
+    finally:
+        bridge.stop()
