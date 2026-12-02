@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from meta_ai_tool.network_proxy import ToggleableProxyBridge, parse_proxy_string
+from meta_ai_tool.network_proxy import ToggleableProxyBridge, check_proxy_live, parse_proxy_string
 
 
 def test_parse_proxy_string_variants() -> None:
@@ -33,3 +33,13 @@ def test_toggleable_proxy_bridge_lifecycle() -> None:
         assert bridge.proxy_enabled is False
     finally:
         bridge.stop()
+
+
+def test_check_proxy_live_validation() -> None:
+    ok, msg = check_proxy_live("", network_mode="Off")
+    assert ok is False
+    assert "select network" in msg.lower()
+
+    ok2, msg2 = check_proxy_live("bad-proxy", network_mode="Proxy")
+    assert ok2 is False
+    assert "invalid proxy" in msg2.lower()

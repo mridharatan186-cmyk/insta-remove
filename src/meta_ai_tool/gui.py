@@ -23,6 +23,7 @@ from meta_ai_tool.credentials import (
     parse_bulk_credentials,
     parse_credentials,
 )
+from meta_ai_tool.network_proxy import check_proxy_live
 from meta_ai_tool.sheets import GOOGLE_APPS_SCRIPT, verify_google_sheet_connection
 from meta_ai_tool.updater import (
     UpdateInfo,
@@ -327,6 +328,36 @@ class MetaAILauncherUI:
             values=("Auto", "US", "UK", "DE", "SG", "IN", "CA", "NL", "JP"),
             state="readonly",
             width=7,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            net_row,
+            text="Save Proxy",
+            command=self._save_proxy_clicked,
+            font=("Segoe UI", 8, "bold"),
+            bg=success,
+            fg=fg,
+            activebackground="#047857",
+            activeforeground=fg,
+            relief=tk.FLAT,
+            padx=9,
+            pady=3,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            net_row,
+            text="Check Proxy",
+            command=self._check_proxy_clicked,
+            font=("Segoe UI", 8, "bold"),
+            bg="#0284C7",
+            fg=fg,
+            activebackground="#0369A1",
+            activeforeground=fg,
+            relief=tk.FLAT,
+            padx=9,
+            pady=3,
+            cursor="hand2",
         ).pack(side=tk.LEFT)
 
         # Middle Full-Width Card: Bulk Accounts + Fields
@@ -597,6 +628,33 @@ class MetaAILauncherUI:
         self._append_log("[Sheet] Settings & Google Sheet URL saved.")
         self._run_status_override = ("URL Saved ✓", "#065F46")
         self.refresh_status()
+
+    def _save_proxy_clicked(self) -> None:
+        self._save_ui_settings()
+        self._append_log("[Network] Proxy & network settings saved.")
+        self._run_status_override = ("Proxy Saved ✓", "#065F46")
+        self.refresh_status()
+
+    def _check_proxy_clicked(self) -> None:
+        mode = self.network_mode_var.get().strip()
+        raw_proxy = self.proxy_var.get().strip()
+        region = self.vpn_region_var.get().strip()
+        self._save_ui_settings()
+        self._append_log(f"[Network] Checking {mode}...")
+
+        def worker() -> None:
+            ok, msg = check_proxy_live(raw_proxy, network_mode=mode, vpn_region=region)
+            self.root.after(0, self._append_log, f"[Network] {msg}")
+            if ok:
+                self._run_status_override = ("Proxy OK ✓", "#065F46")
+                self.root.after(0, self.refresh_status)
+                self.root.after(0, lambda: messagebox.showinfo("Check Proxy", msg))
+            else:
+                self._run_status_override = ("Proxy Error ✗", "#DC2626")
+                self.root.after(0, self.refresh_status)
+                self.root.after(0, lambda: messagebox.showerror("Check Proxy", msg))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _copy_sheet_script(self) -> None:
         self.root.clipboard_clear()

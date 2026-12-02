@@ -272,6 +272,54 @@ class ToggleableProxyBridge:
                 other = b if s is a else a
                 other.sendall(data)
 
+
+def check_proxy_live(
+    raw_proxy: str,
+    network_mode: str = "proxy",
+    vpn_region: str = "Auto",
+    timeout_s: float = 8.0,
+) -> tuple[bool, str]:
+    """Verify proxy/VPN/WARP connectivity and return the resolved public IP."""
+    mode = network_mode.strip().lower()
+    if mode == "off":
+        return False, "Select Network = Proxy, Free VPN, or WARP first."
+
+    if mode == "proxy":
+        upstream = parse_proxy_string(raw_proxy)
+        if upstream is None:
+            return False, "Invalid proxy format. Use host:port or host:port:user:pass."
+    elif mode in {"free vpn", "vpn"}:
+        upstream = fetch_free_vpn_proxy(vpn_region)
+        if upstream is None:
+            return False, f"No working Free VPN proxy found for {vpn_region}."
+    elif mode == "warp":
+        upstream = resolve_warp_browser_proxy()
+        if upstream is None:
+            return False, "No local WARP or fallback proxy available."
+    else:
+        return False, f"Unsupported network mode: {network_mode}"
+
+    bridge = ToggleableProxyBridge(upstream)
+    port = bridge.start()
+    bridge.proxy_enabled = True
+    try:
+        handler = urllib.request.ProxyHandler(
+            {"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"}
+        )
+        opener = urllib.request.build_opener(handler)
+        req = urllib.request.Request(
+            "https://api.ipify.org?format=json",
+            headers={"User-Agent": "MetaAITool/1.0"},
+        )
+        with opener.open(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        ip = data.get("ip", "unknown")
+        return True, f"Connected! IP: {ip} ({upstream.label})"
+    except Exception as exc:
+        return False, f"Proxy check failed ({upstream.label}): {exc}"
+    finally:
+        bridge.stop()
+
     def _connect_via_socks5(
         self,
         upstream: ProxyConfig,
