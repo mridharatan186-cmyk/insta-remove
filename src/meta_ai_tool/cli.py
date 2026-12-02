@@ -169,7 +169,7 @@ def open(
     try:
         with MetaAISession(config, logger) as session:
             session.navigate()
-            session.accept_cookies_if_shown(timeout_ms=2_000)
+            session.accept_cookies_if_shown(timeout_ms=400)
             session.click_use_mobile_or_email()
             if identifier:
                 session.submit_mobile_or_email(identifier)
@@ -210,9 +210,9 @@ def open(
                         session.wait_until_closed()
                     return
             if identifier or password or two_fa:
-                session.accept_cookies_if_shown(timeout_ms=2_500)
+                session.accept_cookies_if_shown(timeout_ms=400)
                 session.click_save_login_info()
-                session.accept_cookies_if_shown(timeout_ms=2_000)
+                session.accept_cookies_if_shown(timeout_ms=400)
                 accounts_page = session.open_accounts_center_in_new_tab(
                     "https://accountscenter.meta.com/manage"
                 )

@@ -24,7 +24,14 @@ from meta_ai_tool.credentials import (
     parse_bulk_credentials,
     parse_credentials,
 )
-from meta_ai_tool.network_proxy import check_proxy_live
+from meta_ai_tool.network_proxy import (
+    check_proxy_live,
+    find_warp_cli,
+    get_warp_status,
+    warp_connect,
+    warp_disconnect,
+    warp_reconnect,
+)
 from meta_ai_tool.sheets import GOOGLE_APPS_SCRIPT, verify_google_sheet_connection
 from meta_ai_tool.updater import (
     UpdateInfo,
@@ -70,6 +77,8 @@ class MetaAILauncherUI:
         self._status_queue: queue.Queue[tuple[Any, ...]] = queue.Queue()
         self._run_started_at: Optional[float] = None
         self._run_timer_active: bool = False
+        self._warp_status: str = "Checking..."
+        self._warp_busy: bool = False
 
         self._configure_ttk_styles()
         self._build_ui()
@@ -78,6 +87,7 @@ class MetaAILauncherUI:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<Map>", lambda _e: self._sync_queue_display())
         self.root.after(100, self._drain_ui_queue)
+        self.root.after(400, self._poll_warp_status)
         self.root.after(1200, lambda: self._check_for_updates(silent=True))
 
     def _configure_ttk_styles(self) -> None:
@@ -133,7 +143,7 @@ class MetaAILauncherUI:
 
         self.queue_summary_label = tk.Label(
             header,
-            text="Pending: 0  |  Running: 0  |  Done: 0",
+            text="Pending: 0  |  Running: 0  |  Done: 0  |  Error: 0",
             font=("Segoe UI", 9, "bold"),
             fg="#CBD5E1",
             bg=bg,
@@ -385,6 +395,68 @@ class MetaAILauncherUI:
             padx=9,
             pady=3,
             cursor="hand2",
+        ).pack(side=tk.LEFT)
+
+        warp_row = tk.Frame(cfg_card, bg=card_bg)
+        warp_row.pack(fill=tk.X, pady=(8, 0))
+
+        tk.Label(warp_row, text="WARP App:", font=("Segoe UI", 9, "bold"), fg=fg, bg=card_bg).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        self.warp_status_label = tk.Label(
+            warp_row,
+            text="Checking...",
+            font=("Segoe UI", 8, "bold"),
+            bg="#334155",
+            fg=fg,
+            padx=10,
+            pady=3,
+        )
+        self.warp_status_label.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.warp_toggle_btn = tk.Button(
+            warp_row,
+            text="Connect WARP",
+            command=self._toggle_warp_clicked,
+            font=("Segoe UI", 8, "bold"),
+            bg=success,
+            fg=fg,
+            activebackground="#047857",
+            activeforeground=fg,
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            cursor="hand2",
+        )
+        self.warp_toggle_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.warp_rotate_btn = tk.Button(
+            warp_row,
+            text="Reconnect (New IP)",
+            command=self._reconnect_warp_clicked,
+            font=("Segoe UI", 8, "bold"),
+            bg="#0284C7",
+            fg=fg,
+            activebackground="#0369A1",
+            activeforeground=fg,
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            cursor="hand2",
+        )
+        self.warp_rotate_btn.pack(side=tk.LEFT, padx=(0, 12))
+
+        self.auto_retry_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            warp_row,
+            text="Auto-Retry Failed (with WARP) & Remove Succeeded",
+            variable=self.auto_retry_var,
+            font=("Segoe UI", 8, "bold"),
+            bg=card_bg,
+            fg=fg,
+            selectcolor=input_bg,
+            activebackground=card_bg,
+            activeforeground=fg,
         ).pack(side=tk.LEFT)
 
         # Middle Full-Width Card: Bulk Accounts + Fields
@@ -683,6 +755,81 @@ class MetaAILauncherUI:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _apply_warp_status_ui(self, status: str) -> None:
+        self._warp_status = status
+        low = status.lower()
+        if low == "connected":
+            self.warp_status_label.configure(text="Connected ✓", bg="#065F46")
+            self.warp_toggle_btn.configure(text="Disconnect WARP", bg="#DC2626", activebackground="#B91C1C")
+        elif low == "connecting":
+            self.warp_status_label.configure(text="Connecting...", bg="#D97706")
+            self.warp_toggle_btn.configure(text="Disconnect WARP", bg="#DC2626", activebackground="#B91C1C")
+        elif low == "disconnected":
+            self.warp_status_label.configure(text="Disconnected", bg="#991B1B")
+            self.warp_toggle_btn.configure(text="Connect WARP", bg="#059669", activebackground="#047857")
+        elif low == "not installed":
+            self.warp_status_label.configure(text="Not Installed", bg="#475569")
+            self.warp_toggle_btn.configure(text="Connect WARP", bg="#475569", state=tk.DISABLED)
+            self.warp_rotate_btn.configure(state=tk.DISABLED)
+        else:
+            self.warp_status_label.configure(text=status[:22], bg="#475569")
+
+    def _poll_warp_status(self) -> None:
+        def worker() -> None:
+            status, _ = get_warp_status()
+            try:
+                self.root.after(0, self._apply_warp_status_ui, status)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+        try:
+            self.root.after(2500, self._poll_warp_status)
+        except Exception:
+            pass
+
+    def _toggle_warp_clicked(self) -> None:
+        if self._warp_busy:
+            return
+        self._warp_busy = True
+        currently_connected = self._warp_status.lower() in {"connected", "connecting"}
+        action_label = "Disconnecting WARP..." if currently_connected else "Connecting WARP..."
+        self._append_log(f"[WARP] {action_label}")
+        self.warp_status_label.configure(text=action_label, bg="#D97706")
+
+        def worker() -> None:
+            try:
+                ok, msg = warp_disconnect() if currently_connected else warp_connect()
+                status, _ = get_warp_status()
+                self.root.after(0, self._apply_warp_status_ui, status)
+                self.root.after(0, self._append_log, f"[WARP] {'OK' if ok else 'Error'}: {msg}")
+            finally:
+                self._warp_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _reconnect_warp_clicked(self) -> None:
+        if self._warp_busy:
+            return
+        self._warp_busy = True
+        self._append_log("[WARP] Reconnecting WARP for a fresh IP...")
+        self.warp_status_label.configure(text="Reconnecting...", bg="#0284C7")
+
+        def worker() -> None:
+            try:
+                ok, msg = warp_reconnect()
+                status, _ = get_warp_status()
+                self.root.after(0, self._apply_warp_status_ui, status)
+                self.root.after(
+                    0,
+                    self._append_log,
+                    f"[WARP] Reconnected (New IP): {msg}" if ok else f"[WARP] Reconnect failed: {msg}",
+                )
+            finally:
+                self._warp_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _copy_sheet_script(self) -> None:
         self.root.clipboard_clear()
         self.root.clipboard_append(GOOGLE_APPS_SCRIPT)
@@ -747,6 +894,8 @@ class MetaAILauncherUI:
             self.proxy_var.set(str(data["proxy"]))
         if data.get("vpn_region"):
             self.vpn_region_var.set(str(data["vpn_region"]))
+        if isinstance(data.get("auto_retry"), bool):
+            self.auto_retry_var.set(data["auto_retry"])
 
     def _save_ui_settings(self) -> None:
         path = self._settings_path()
@@ -761,6 +910,7 @@ class MetaAILauncherUI:
                 "network_mode": self.network_mode_var.get().strip(),
                 "proxy": self.proxy_var.get().strip(),
                 "vpn_region": self.vpn_region_var.get().strip(),
+                "auto_retry": bool(self.auto_retry_var.get()),
             }
             path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         except Exception:
@@ -791,9 +941,10 @@ class MetaAILauncherUI:
     def _update_queue_summary(self) -> None:
         pending = sum(1 for st, _ in self._row_states if st == "Pending")
         running = sum(1 for st, _ in self._row_states if st == "Running")
-        done = sum(1 for st, _ in self._row_states if st not in {"Pending", "Running"})
+        done = sum(1 for st, _ in self._row_states if st == "✓ Done")
+        errors = sum(1 for st, _ in self._row_states if st == "✗ Error")
         self.queue_summary_label.configure(
-            text=f"Pending: {pending}  |  Running: {running}  |  Done: {done}"
+            text=f"Pending: {pending}  |  Running: {running}  |  Done: {done}  |  Error: {errors}"
         )
 
     def _refresh_queue_tree(self) -> None:
@@ -968,39 +1119,45 @@ class MetaAILauncherUI:
 
     def _drain_ui_queue(self) -> None:
         """Drain all row/badge status updates first, then batch log lines."""
-        while True:
+        try:
+            while True:
+                try:
+                    item = self._status_queue.get_nowait()
+                except queue.Empty:
+                    break
+                kind = item[0]
+                if kind == "row":
+                    _, idx, status, detail = item
+                    self._update_row_state(idx, status, detail)
+                elif kind == "badge":
+                    _, text, color = item
+                    self._run_status_override = (text, color)
+                    self.refresh_status()
+
+            processed = 0
+            while processed < 400:
+                try:
+                    item = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                kind = item[0]
+                if kind == "log":
+                    _, text = item
+                    self._append_log(text)
+                processed += 1
+
+            if self._run_timer_active and self._run_started_at is not None:
+                elapsed = max(0, int(time.monotonic() - self._run_started_at))
+                hrs, rem = divmod(elapsed, 3600)
+                mins, secs = divmod(rem, 60)
+                self.run_time_label.configure(text=f"Run Time: {hrs:02d}:{mins:02d}:{secs:02d}")
+        except Exception:
+            pass
+        finally:
             try:
-                item = self._status_queue.get_nowait()
-            except queue.Empty:
-                break
-            kind = item[0]
-            if kind == "row":
-                _, idx, status, detail = item
-                self._update_row_state(idx, status, detail)
-            elif kind == "badge":
-                _, text, color = item
-                self._run_status_override = (text, color)
-                self.refresh_status()
-
-        processed = 0
-        while processed < 400:
-            try:
-                item = self._ui_queue.get_nowait()
-            except queue.Empty:
-                break
-            kind = item[0]
-            if kind == "log":
-                _, text = item
-                self._append_log(text)
-            processed += 1
-
-        if self._run_timer_active and self._run_started_at is not None:
-            elapsed = max(0, int(time.monotonic() - self._run_started_at))
-            hrs, rem = divmod(elapsed, 3600)
-            mins, secs = divmod(rem, 60)
-            self.run_time_label.configure(text=f"Run Time: {hrs:02d}:{mins:02d}:{secs:02d}")
-
-        self.root.after(80, self._drain_ui_queue)
+                self.root.after(80, self._drain_ui_queue)
+            except Exception:
+                pass
 
     def _sync_queue_display(self) -> None:
         """Re-sync visible Treeview rows and summary when window is restored from minimize."""
@@ -1075,6 +1232,57 @@ class MetaAILauncherUI:
                 self._status_queue.put(("row", idx, "✗ Error", str(exc)[:30]))
             self._ui_queue.put(("log", f"[{tag}] [Error] {exc}"))
 
+    def _prune_succeeded_accounts(self) -> tuple[int, int]:
+        """Remove all accounts marked '✓ Done' from the queue and Bulk Accounts box."""
+        while True:
+            try:
+                item = self._status_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item[0] == "row":
+                _, r_idx, r_status, r_detail = item
+                self._update_row_state(r_idx, r_status, r_detail)
+
+        kept_accounts: list[tuple[str, str, str]] = []
+        kept_states: list[tuple[str, str]] = []
+        removed = 0
+        for acc, state in zip(self._accounts, self._row_states):
+            if state[0] == "✓ Done":
+                removed += 1
+            else:
+                kept_accounts.append(acc)
+                kept_states.append(state)
+
+        if removed > 0:
+            self._accounts = kept_accounts
+            self._row_states = kept_states
+            self._account_index = 0
+            self.bulk_text.delete("1.0", tk.END)
+            if kept_accounts:
+                self.bulk_text.insert("1.0", format_credentials_text(kept_accounts))
+                self._show_current_account()
+            else:
+                self.identifier_var.set("")
+                self.password_var.set("")
+                self.two_fa_var.set("")
+            self._refresh_queue_tree()
+        return removed, len(kept_accounts)
+
+    def _run_ui_sync(self, fn: Any) -> Any:
+        """Execute a callable on the Tkinter main thread and return its result."""
+        done = threading.Event()
+        box: dict[str, Any] = {}
+
+        def _call() -> None:
+            try:
+                box["val"] = fn()
+            finally:
+                done.set()
+
+        self.root.after(0, _call)
+        done.wait(timeout=10.0)
+        return box.get("val")
+
     def start_browser(self) -> None:
         if not self.new_password_var.get().strip():
             messagebox.showwarning("New Password Required", "Please enter New Password first!")
@@ -1099,6 +1307,9 @@ class MetaAILauncherUI:
 
         def run_single() -> None:
             self._run_account_worker(idx, args, tag)
+            removed, remaining = self._run_ui_sync(self._prune_succeeded_accounts) or (0, len(self._accounts))
+            if removed > 0:
+                self._ui_queue.put(("log", f"[Queue] Removed {removed} succeeded account ({remaining} remaining)."))
             with self._procs_lock:
                 still_running = len(self._active_procs) > 0
             if not still_running:
@@ -1133,34 +1344,72 @@ class MetaAILauncherUI:
         self._append_log(f"--- Starting batch: {len(self._accounts)} accounts | {threads} threads ---")
 
         def batch_runner() -> None:
-            with ThreadPoolExecutor(max_workers=threads) as pool:
-                futures = []
-                for idx, (identifier, password, two_fa) in enumerate(self._accounts):
-                    if self._stop_requested:
+            def run_round(accounts_snapshot: list[tuple[str, str, str]]) -> None:
+                with ThreadPoolExecutor(max_workers=threads) as pool:
+                    futures = []
+                    for idx, (identifier, password, two_fa) in enumerate(accounts_snapshot):
+                        if self._stop_requested:
+                            break
+                        rect = (
+                            self._compute_tile_rect(idx % threads, threads)
+                            if threads > 1 and not self.hidden_var.get()
+                            else ""
+                        )
+                        args = self._build_open_args(
+                            identifier,
+                            password,
+                            two_fa,
+                            auto_close=True,
+                            win_rect=rect,
+                        )
+                        tag = f"#{idx + 1} {identifier}"
+                        futures.append(pool.submit(self._run_account_worker, idx, args, tag))
+                    self._batch_futures = futures
+                    for fut in futures:
+                        if self._stop_requested:
+                            fut.cancel()
+                            continue
+                        try:
+                            fut.result()
+                        except Exception:
+                            pass
+
+            run_round(list(self._accounts))
+            removed, remaining = self._run_ui_sync(self._prune_succeeded_accounts) or (0, len(self._accounts))
+            if removed > 0:
+                self._ui_queue.put(("log", f"[Queue] Removed {removed} succeeded account(s); {remaining} remaining."))
+
+            if not self._stop_requested and self.auto_retry_var.get() and remaining > 0:
+                for retry_round in range(1, 3):
+                    if self._stop_requested or remaining == 0:
                         break
-                    rect = (
-                        self._compute_tile_rect(idx % threads, threads)
-                        if threads > 1 and not self.hidden_var.get()
-                        else ""
-                    )
-                    args = self._build_open_args(
-                        identifier,
-                        password,
-                        two_fa,
-                        auto_close=True,
-                        win_rect=rect,
-                    )
-                    tag = f"#{idx + 1} {identifier}"
-                    futures.append(pool.submit(self._run_account_worker, idx, args, tag))
-                self._batch_futures = futures
-                for fut in futures:
-                    if self._stop_requested:
-                        fut.cancel()
-                        continue
-                    try:
-                        fut.result()
-                    except Exception:
-                        pass
+                    if self.network_mode_var.get().strip().lower() == "warp" and find_warp_cli():
+                        self._status_queue.put(("badge", "WARP Rotating...", "#0284C7"))
+                        self._ui_queue.put(("log", f"[WARP] Reconnecting WARP for fresh IP before retry round {retry_round}..."))
+                        ok, msg = warp_reconnect()
+                        status, _ = get_warp_status()
+                        self.root.after(0, self._apply_warp_status_ui, status)
+                        self._ui_queue.put(
+                            ("log", f"[WARP] {'Reconnected: ' + msg if ok else 'Reconnect warning: ' + msg}")
+                        )
+
+                    self._ui_queue.put(("log", f"--- Auto-Retry Round {retry_round}: {remaining} failed account(s) ---"))
+                    self._status_queue.put(("badge", f"Retry #{retry_round} ({remaining})", "#D97706"))
+
+                    def _prep_retry() -> list[tuple[str, str, str]]:
+                        self._row_states = [("Pending", "Retrying...") for _ in self._accounts]
+                        self._refresh_queue_tree()
+                        return list(self._accounts)
+
+                    retry_snapshot = self._run_ui_sync(_prep_retry) or []
+                    if not retry_snapshot:
+                        break
+                    run_round(retry_snapshot)
+                    removed, remaining = self._run_ui_sync(self._prune_succeeded_accounts) or (0, len(self._accounts))
+                    if removed > 0:
+                        self._ui_queue.put(
+                            ("log", f"[Queue] Retry #{retry_round}: removed {removed} succeeded; {remaining} remaining.")
+                        )
 
             self._batch_futures = []
             self._run_timer_active = False

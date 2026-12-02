@@ -12,14 +12,18 @@ import socket
 import string
 import subprocess
 import threading
+import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 _RECENT_IP_LOCK = threading.Lock()
 _RECENT_IPS: list[str] = []
+_WARP_OP_LOCK = threading.Lock()
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 @dataclass(frozen=True)
@@ -145,13 +149,24 @@ def fetch_free_vpn_proxy(
             continue
 
     random.shuffle(candidates)
-    for cfg in candidates[:30]:
+    batch = candidates[:30]
+    if not batch:
+        return None
+
+    def _probe(cfg: ProxyConfig) -> Optional[ProxyConfig]:
         try:
-            with socket.create_connection((cfg.host, cfg.port), timeout=2.0):
-                _record_used_ip(cfg.label)
+            with socket.create_connection((cfg.host, cfg.port), timeout=1.5):
                 return cfg
         except Exception:
-            continue
+            return None
+
+    with ThreadPoolExecutor(max_workers=min(15, len(batch))) as pool:
+        futures = [pool.submit(_probe, cfg) for cfg in batch]
+        for fut in as_completed(futures):
+            hit = fut.result()
+            if hit is not None:
+                _record_used_ip(hit.label)
+                return hit
     return None
 
 
@@ -167,11 +182,117 @@ def find_warp_cli() -> Optional[str]:
     return None
 
 
-def resolve_warp_browser_proxy(exclude_labels: Optional[set[str]] = None) -> Optional[ProxyConfig]:
-    """Return a per-browser WARP/proxy endpoint without toggling the global PC WARP app.
+def _run_warp_cli(*args: str, timeout_s: float = 8.0) -> tuple[bool, str]:
+    """Execute a warp-cli command without flashing a console window."""
+    cli = find_warp_cli()
+    if not cli:
+        return False, "warp-cli.exe not found"
+    try:
+        res = subprocess.run(
+            [cli, "--no-ansi", *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            creationflags=_NO_WINDOW,
+        )
+        out = (res.stdout or res.stderr or "").strip()
+        return res.returncode == 0, out
+    except Exception as exc:
+        return False, str(exc)
 
-    Checks Cloudflare WARP's local SOCKS5 proxy port (127.0.0.1:40000) first;
-    if unavailable (or excluded for rotation), picks a random verified proxy.
+
+def get_warp_status() -> tuple[str, str]:
+    """Return (status, detail) for the local Cloudflare WARP / Cloudflare One client."""
+    if not find_warp_cli():
+        return "Not Installed", "Cloudflare WARP CLI not found"
+    ok, out = _run_warp_cli("--json", "status", timeout_s=5.0)
+    if ok and out:
+        try:
+            data = json.loads(out)
+            status = str(data.get("status") or "Unknown")
+            return status, out
+        except Exception:
+            pass
+    ok, out = _run_warp_cli("status", timeout_s=5.0)
+    if not ok:
+        return "Error", out or "Failed to query WARP status"
+    low = out.lower()
+    if "connected" in low and "disconnected" not in low:
+        return "Connected", out
+    if "connecting" in low:
+        return "Connecting", out
+    if "disconnected" in low:
+        return "Disconnected", out
+    return out.splitlines()[0] if out else "Unknown", out
+
+
+def warp_connect(timeout_s: float = 12.0) -> tuple[bool, str]:
+    """Connect the local Cloudflare WARP client and wait until Connected."""
+    with _WARP_OP_LOCK:
+        ok, out = _run_warp_cli("connect", timeout_s=8.0)
+        if not ok:
+            return False, out or "warp-cli connect failed"
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            status, detail = get_warp_status()
+            if status.lower() == "connected":
+                return True, "Connected"
+            time.sleep(0.4)
+        status, _ = get_warp_status()
+        return status.lower() == "connected", f"WARP status: {status}"
+
+
+def warp_disconnect(timeout_s: float = 8.0) -> tuple[bool, str]:
+    """Disconnect the local Cloudflare WARP client and wait until Disconnected."""
+    with _WARP_OP_LOCK:
+        ok, out = _run_warp_cli("disconnect", timeout_s=8.0)
+        if not ok:
+            return False, out or "warp-cli disconnect failed"
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            status, _ = get_warp_status()
+            if status.lower() == "disconnected":
+                return True, "Disconnected"
+            time.sleep(0.35)
+        status, _ = get_warp_status()
+        return status.lower() == "disconnected", f"WARP status: {status}"
+
+
+def warp_reconnect(pause_s: float = 0.8, timeout_s: float = 15.0) -> tuple[bool, str]:
+    """Disconnect and reconnect Cloudflare WARP to rotate the public IP."""
+    with _WARP_OP_LOCK:
+        ok, out = _run_warp_cli("disconnect", timeout_s=8.0)
+        if not ok:
+            return False, out or "warp-cli disconnect failed"
+        disc_deadline = time.monotonic() + 5.0
+        while time.monotonic() < disc_deadline:
+            status, _ = get_warp_status()
+            if status.lower() == "disconnected":
+                break
+            time.sleep(0.3)
+        if pause_s > 0:
+            time.sleep(pause_s)
+        ok, out = _run_warp_cli("connect", timeout_s=8.0)
+        if not ok:
+            return False, out or "warp-cli connect failed"
+        conn_deadline = time.monotonic() + timeout_s
+        while time.monotonic() < conn_deadline:
+            status, _ = get_warp_status()
+            if status.lower() == "connected":
+                return True, "Connected"
+            time.sleep(0.4)
+        status, _ = get_warp_status()
+        return status.lower() == "connected", f"WARP status: {status}"
+
+
+def resolve_warp_browser_proxy(exclude_labels: Optional[set[str]] = None) -> Optional[ProxyConfig]:
+    """Return a per-browser WARP/proxy endpoint if local SOCKS5 mode is active.
+
+    Checks Cloudflare WARP's local SOCKS5 proxy port (127.0.0.1:40000);
+    if the system WARP CLI is installed in tunnel mode, returns None so Playwright
+    uses the system WARP tunnel directly instead of falling back to free proxies.
     """
     excluded = exclude_labels or set()
     for port in (40000, 1080):
@@ -183,6 +304,8 @@ def resolve_warp_browser_proxy(exclude_labels: Optional[set[str]] = None) -> Opt
                 return ProxyConfig(host="127.0.0.1", port=port, scheme="socks5")
         except Exception:
             continue
+    if find_warp_cli():
+        return None
     return fetch_free_vpn_proxy("Auto", exclude_labels=excluded)
 
 
@@ -341,6 +464,21 @@ def check_proxy_live(
     elif mode == "warp":
         upstream = resolve_warp_browser_proxy()
         if upstream is None:
+            if find_warp_cli():
+                status, _ = get_warp_status()
+                if status.lower() != "connected":
+                    return False, f"WARP is {status}. Click 'Connect WARP' first."
+                try:
+                    req = urllib.request.Request(
+                        "https://api.ipify.org?format=json",
+                        headers={"User-Agent": "MetaAITool/1.0"},
+                    )
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    ip = data.get("ip", "unknown")
+                    return True, f"WARP Connected! IP: {ip}"
+                except Exception as exc:
+                    return False, f"WARP IP check failed: {exc}"
             return False, "No local WARP or fallback proxy available."
     else:
         return False, f"Unsupported network mode: {network_mode}"

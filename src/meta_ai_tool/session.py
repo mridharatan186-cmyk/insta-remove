@@ -17,8 +17,10 @@ from meta_ai_tool.credentials import generate_totp_code
 from meta_ai_tool.network_proxy import (
     ToggleableProxyBridge,
     fetch_free_vpn_proxy,
+    find_warp_cli,
     parse_proxy_pool,
     resolve_warp_browser_proxy,
+    warp_reconnect,
 )
 
 if TYPE_CHECKING:
@@ -165,8 +167,11 @@ class MetaAISession:
             if upstream is not None:
                 self._proxy_bridge = ToggleableProxyBridge(upstream)
                 port = self._proxy_bridge.start()
+                self._proxy_bridge.proxy_enabled = True
                 launch_kwargs["proxy"] = {"server": f"http://127.0.0.1:{port}"}
-                self.logger.info("Local proxy bridge ready on 127.0.0.1:%d -> %s", port, upstream.label)
+                self.logger.info("Local proxy bridge active on 127.0.0.1:%d -> %s", port, upstream.label)
+            elif net_mode == "warp" and find_warp_cli():
+                self.logger.info("Using system Cloudflare WARP tunnel directly.")
             else:
                 self.logger.warning("No working %s endpoint found; using direct connection.", net_mode)
         exec_path = resolve_browser_executable(self.config.browser)
@@ -218,7 +223,7 @@ class MetaAISession:
         self.logger.info("Navigating to %s", self.config.meta_ai_url)
         self.page.goto(self.config.meta_ai_url, wait_until="domcontentloaded")
 
-    def accept_cookies_if_shown(self, page: Page | None = None, timeout_ms: int = 2_500) -> bool:
+    def accept_cookies_if_shown(self, page: Page | None = None, timeout_ms: int = 400) -> bool:
         """If Meta's cookie consent page is shown, scroll down and click 'Allow all cookies'."""
         target = page or self.page
         consent_markers = (
@@ -326,7 +331,6 @@ class MetaAISession:
                 continue
 
         if not clicked:
-            self._disable_proxy_after_number_step(net_mode)
             self.logger.debug("'Continue' button not clickable; skipping.")
         return clicked
 
@@ -335,14 +339,23 @@ class MetaAISession:
             self._proxy_bridge.proxy_enabled = False
             mode = (net_mode or self.config.network_mode).strip().lower()
             mode_label = "WARP" if mode == "warp" else "Proxy"
-            self._show_browser_toast(f"{mode_label} Stopped (Direct)", "#DC2626")
-            self.logger.info("%s disabled after passing number step.", mode_label)
+            self._show_browser_toast(f"{mode_label} Disconnected (Direct)", "#DC2626")
+            self.logger.info("%s disabled after reaching Accounts Center Manage.", mode_label)
 
     def _rotate_proxy_ip(self, used_labels: set[str]) -> bool:
-        """Switch the active proxy bridge to a fresh IP when rate-limited."""
+        """Switch the active proxy bridge or system WARP to a fresh IP when rate-limited."""
+        net_mode = self.config.network_mode.strip().lower()
+        if net_mode == "warp" and self._proxy_bridge is None and find_warp_cli():
+            self._show_browser_toast("WARP Reconnecting (New IP)...", "#0284C7")
+            ok, msg = warp_reconnect()
+            if ok:
+                self._show_browser_toast("WARP Connected (New IP)", "#059669")
+                self.logger.info("Rotated system WARP connection for fresh IP.")
+                return True
+            self.logger.warning("WARP reconnect failed: %s", msg)
+            return False
         if self._proxy_bridge is None:
             return False
-        net_mode = self.config.network_mode.strip().lower()
         if net_mode == "warp":
             new_up = resolve_warp_browser_proxy(exclude_labels=used_labels)
         elif net_mode == "vpn":
@@ -417,6 +430,7 @@ class MetaAISession:
         rate_limit_candidates = (
             self.page.get_by_text("Try again later", exact=False).first,
             self.page.get_by_text("too many codes", exact=False).first,
+            self.page.get_by_text("Something went wrong", exact=False).first,
         )
         used_ips: set[str] = set()
         if self._proxy_bridge is not None and self._proxy_bridge.upstream is not None:
@@ -463,11 +477,8 @@ class MetaAISession:
         if first_seen in rate_limit_candidates:
             self._disable_proxy_after_number_step()
             self.last_error = "Rate limit: Try again later"
-            self.logger.warning("Rate limited by Meta ('Try again later') after IP retries.")
+            self.logger.warning("Rate limited by Meta ('Try again later' / 'Something went wrong') after IP retries.")
             return False
-
-        # Number step succeeded or account not found -> turn off proxy for remaining pages.
-        self._disable_proxy_after_number_step()
 
         if first_seen in not_found_candidates:
             self.last_error = "Account not found"
@@ -491,40 +502,98 @@ class MetaAISession:
         pw_box.fill(password)
         self.logger.info("Filled password.")
 
-        for btn in (
-            self.page.get_by_role("button", name="Continue").first,
-            self.page.locator('button:has-text("Continue"), [role="button"]:has-text("Continue")').first,
-        ):
-            try:
-                btn.wait_for(state="visible", timeout=3_000)
-                btn.click()
-                self.logger.info("Clicked 'Continue' after password.")
-                return True
-            except PlaywrightTimeoutError:
-                continue
+        continue_candidates = (
+            self.page.get_by_role("button", name="Continue").last,
+            self.page.locator('button:has-text("Continue"), [role="button"]:has-text("Continue")').last,
+        )
+        cont_btn = self._wait_first_visible(continue_candidates, 5_000)
+        if cont_btn is not None:
+            for _ in range(15):
+                try:
+                    if cont_btn.is_enabled():
+                        break
+                except Exception:
+                    pass
+                self.page.wait_for_timeout(120)
+            pw_heading = self.page.get_by_text("Enter your password", exact=False).first
+            for attempt in range(3):
+                try:
+                    if attempt == 0:
+                        cont_btn.click()
+                    elif attempt == 1:
+                        cont_btn.click(force=True)
+                    else:
+                        cont_btn.evaluate("el => el.click()")
+                    self.logger.info("Clicked 'Continue' after password (attempt %d).", attempt + 1)
+                except Exception:
+                    pass
+                self.page.wait_for_timeout(1_200)
+                try:
+                    if not pw_heading.is_visible():
+                        return True
+                except Exception:
+                    return True
+                cont_btn = self._wait_first_visible(continue_candidates, 2_000) or cont_btn
+            return True
 
         self.page.keyboard.press("Enter")
         return True
 
+    def _page_has_any_text(self, *phrases: str) -> bool:
+        """Read visible page text and return True if any phrase (case-insensitive) is present."""
+        try:
+            body = (self.page.inner_text("body") or "").lower()
+        except Exception:
+            return False
+        return any(p.lower() in body for p in phrases)
+
     def click_two_factor_next(self, timeout_ms: int = 8_000) -> bool:
         """Click 'Next' on the 'Confirm your Meta Account' 2FA method screen if shown."""
-        for btn in (
-            self.page.get_by_role("button", name="Next").first,
-            self.page.locator('button:has-text("Next"), [role="button"]:has-text("Next")').first,
-        ):
-            try:
-                btn.wait_for(state="visible", timeout=max(1_000, timeout_ms // 2))
-                btn.click()
-                self.logger.info("Clicked 'Next' on 2FA method screen.")
-                return True
-            except PlaywrightTimeoutError:
-                continue
-        self.logger.debug("2FA method 'Next' button not visible; skipping.")
+        # Wait briefly if the password screen is still transitioning.
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while time.monotonic() < deadline:
+            if self._page_has_any_text("save your login info", "authentication app", "enter the code", "login code", "6-digit"):
+                break
+            if self._page_has_any_text("confirm your meta account", "choose a way to confirm", "two-factor"):
+                for btn in (
+                    self.page.get_by_role("button", name="Next").first,
+                    self.page.locator('button:has-text("Next"), [role="button"]:has-text("Next")').first,
+                ):
+                    try:
+                        if btn.is_visible():
+                            btn.click()
+                            self.logger.info("Clicked 'Next' on 2FA method screen.")
+                            return True
+                    except Exception:
+                        continue
+            self.page.wait_for_timeout(300)
+        self.logger.debug("2FA method 'Next' button not needed or not visible; skipping.")
         return False
 
     def submit_two_factor_code(self, secret_or_code: str, timeout_ms: int = 12_000) -> bool:
-        """Generate TOTP code from 2FA secret, fill the code input, and click Next/Continue."""
+        """Read page state, then generate TOTP code, fill the 2FA input, and click Next."""
         if not secret_or_code.strip():
+            return False
+
+        # Always read the page state first so we never type the 2FA code into a password/number box.
+        wait_deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while time.monotonic() < wait_deadline:
+            if self._page_has_any_text("incorrect password", "wrong password", "password you entered is incorrect"):
+                self.last_error = "Incorrect password"
+                self.logger.warning("Password rejected by Meta.")
+                return False
+            if self._page_has_any_text("save your login info"):
+                self.logger.info("Already past login ('Save your login info'); skipping 2FA.")
+                return True
+            if self._page_has_any_text("enter your password", "what's your mobile number"):
+                self.page.wait_for_timeout(350)
+                continue
+            if self._page_has_any_text("code", "authentication", "two-factor", "2fa", "6-digit", "confirm your"):
+                break
+            self.page.wait_for_timeout(300)
+
+        if self._page_has_any_text("enter your password", "what's your mobile number"):
+            self.logger.warning("Still on password/number screen; refusing to type 2FA code there.")
             return False
 
         code = generate_totp_code(secret_or_code)
@@ -533,18 +602,9 @@ class MetaAISession:
             self.page.locator('input[inputmode="numeric"]').first,
             self.page.get_by_label("Code", exact=False).first,
             self.page.get_by_placeholder("Code", exact=False).first,
-            self.page.locator('input[type="text"], input[type="tel"], input[type="number"]').first,
+            self.page.locator('input[type="text"]:not([type="password"]), input[type="tel"], input[type="number"]').first,
         )
-        per_timeout = max(1_000, timeout_ms // len(code_candidates))
-        code_box: Locator | None = None
-        for locator in code_candidates:
-            try:
-                locator.wait_for(state="visible", timeout=per_timeout)
-                code_box = locator
-                break
-            except PlaywrightTimeoutError:
-                continue
-
+        code_box = self._wait_first_visible(code_candidates, min(timeout_ms, 6_000))
         if code_box is None:
             self.logger.debug("2FA code input not visible; skipping.")
             return False
@@ -600,13 +660,15 @@ class MetaAISession:
         if self._context is None:
             raise SessionError("Browser context is not started.")
         # Brief pause so post-login cookies finish settling before opening the new tab.
-        self.page.wait_for_timeout(1_500)
+        self.page.wait_for_timeout(500)
+        # Login is complete; disconnect per-browser proxy/VPN before opening Accounts Center Manage.
+        self._disable_proxy_after_number_step()
         new_page = self._context.new_page()
         new_page.set_default_timeout(self.config.timeout_ms)
         self.logger.info("Opening Accounts Center in new tab: %s", url)
         new_page.goto(url, wait_until="domcontentloaded")
         new_page.bring_to_front()
-        self.accept_cookies_if_shown(new_page, timeout_ms=2_500)
+        self.accept_cookies_if_shown(new_page, timeout_ms=400)
         return new_page
 
     def move_instagram_out_of_meta_account(
@@ -644,7 +706,7 @@ class MetaAISession:
                     'xpath=//*[normalize-space()="Instagram"]/following::*[normalize-space()="Manage"][1]'
                 ).first,
             )
-            check_timeout = 4_000
+            check_timeout = 1_500
             if not self._click_first_visible(
                 ig_manage_candidates, check_timeout, f"Instagram Manage (#{idx + 1})"
             ):
@@ -860,7 +922,7 @@ class MetaAISession:
                 break
 
             moved_any = True
-            page.wait_for_timeout(1_200)
+            page.wait_for_timeout(500)
             if manage_url not in page.url:
                 page.goto(manage_url, wait_until="domcontentloaded")
             self._wait_first_visible(
@@ -959,7 +1021,7 @@ class MetaAISession:
             return False
 
         # Wait for Change password request to finish (ignore screen-reader 'Input ... is' live alerts).
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 4.5
         while time.monotonic() < deadline:
             err_text = self._detect_real_error(page)
             if err_text:
@@ -967,12 +1029,11 @@ class MetaAISession:
                 self.logger.warning("Password change error detected: %s", err_text)
                 return False
             try:
-                heading_visible = page.get_by_text("Change password", exact=True).first.is_visible()
-                if not heading_visible:
+                if not current_box.is_visible():
                     return True
             except Exception:
                 return True
-            time.sleep(0.25)
+            time.sleep(0.2)
         return True
 
     def _detect_real_error(self, page: Page) -> str | None:
