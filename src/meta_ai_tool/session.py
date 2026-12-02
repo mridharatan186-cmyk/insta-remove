@@ -218,34 +218,50 @@ class MetaAISession:
             self._temp_profile_dir = None
 
     def navigate(self) -> None:
-        """Navigate to the configured Meta AI URL, recovering if a proxy fails."""
+        """Navigate to the configured Meta AI URL, recovering if proxy or WARP network flickers."""
         self.logger.info("Navigating to %s", self.config.meta_ai_url)
-        try:
-            self.page.goto(self.config.meta_ai_url, wait_until="domcontentloaded")
-        except Exception as exc:
-            err = str(exc)
-            proxy_err_tokens = (
-                "ERR_INVALID_AUTH_CREDENTIALS",
-                "ERR_PROXY_CONNECTION_FAILED",
-                "ERR_TUNNEL_CONNECTION_FAILED",
-                "ERR_SOCKS_CONNECTION_FAILED",
-                "ERR_CONNECTION_RESET",
-                "ERR_TIMED_OUT",
-            )
-            if (
-                self._proxy_bridge is not None
-                and self._proxy_bridge.proxy_enabled
-                and any(tok in err for tok in proxy_err_tokens)
-            ):
-                self.logger.warning(
-                    "Proxy failed during navigation (%s); disabling proxy bridge and retrying.",
-                    err.splitlines()[0],
-                )
-                self._proxy_bridge.proxy_enabled = False
+        proxy_err_tokens = (
+            "ERR_INVALID_AUTH_CREDENTIALS",
+            "ERR_PROXY_CONNECTION_FAILED",
+            "ERR_TUNNEL_CONNECTION_FAILED",
+            "ERR_SOCKS_CONNECTION_FAILED",
+            "ERR_CONNECTION_RESET",
+            "ERR_TIMED_OUT",
+        )
+        net_flicker_tokens = (
+            "ERR_NETWORK_CHANGED",
+            "ERR_NAME_NOT_RESOLVED",
+            "ERR_INTERNET_DISCONNECTED",
+            "ERR_CONNECTION_ABORTED",
+            "ERR_ADDRESS_UNREACHABLE",
+        )
+        for attempt in range(3):
+            try:
                 self.page.goto(self.config.meta_ai_url, wait_until="domcontentloaded")
-                self._show_browser_toast("Proxy Error (407/Dead) - Direct", "#DC2626")
                 return
-            raise
+            except Exception as exc:
+                err = str(exc)
+                if (
+                    self._proxy_bridge is not None
+                    and self._proxy_bridge.proxy_enabled
+                    and any(tok in err for tok in proxy_err_tokens)
+                ):
+                    self.logger.warning(
+                        "Proxy failed during navigation (%s); disabling proxy bridge and retrying.",
+                        err.splitlines()[0],
+                    )
+                    self._proxy_bridge.proxy_enabled = False
+                    self.page.goto(self.config.meta_ai_url, wait_until="domcontentloaded")
+                    self._show_browser_toast("Proxy Error (407/Dead) - Direct", "#DC2626")
+                    return
+                if attempt < 2 and any(tok in err for tok in net_flicker_tokens):
+                    self.logger.warning(
+                        "Network changed during WARP/VPN navigation (%s); retrying in 1.5s...",
+                        err.splitlines()[0],
+                    )
+                    self.page.wait_for_timeout(1_500)
+                    continue
+                raise
 
     def accept_cookies_if_shown(self, page: Page | None = None, timeout_ms: int = 400) -> bool:
         """If Meta's cookie consent page is shown, scroll down and click 'Allow all cookies'."""

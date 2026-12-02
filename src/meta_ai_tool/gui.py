@@ -1326,6 +1326,8 @@ class MetaAILauncherUI:
             status, _ = get_warp_status()
             self.root.after(0, self._apply_warp_status_ui, status)
             self._ui_queue.put(("log", f"[WARP] {'Connected: ' + msg if ok else 'Warning: ' + msg}"))
+            if ok:
+                time.sleep(1.2)
 
         def _disconnect_warp_after_login(reason: str = "done") -> None:
             if not _is_warp_enabled() or not find_warp_cli():
