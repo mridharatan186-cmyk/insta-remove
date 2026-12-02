@@ -167,9 +167,8 @@ class MetaAISession:
             if upstream is not None:
                 self._proxy_bridge = ToggleableProxyBridge(upstream)
                 port = self._proxy_bridge.start()
-                self._proxy_bridge.proxy_enabled = True
                 launch_kwargs["proxy"] = {"server": f"http://127.0.0.1:{port}"}
-                self.logger.info("Local proxy bridge active on 127.0.0.1:%d -> %s", port, upstream.label)
+                self.logger.info("Local proxy bridge ready on 127.0.0.1:%d -> %s", port, upstream.label)
             elif net_mode == "warp" and find_warp_cli():
                 self.logger.info("Using system Cloudflare WARP tunnel directly.")
             else:
@@ -219,9 +218,34 @@ class MetaAISession:
             self._temp_profile_dir = None
 
     def navigate(self) -> None:
-        """Navigate to the configured Meta AI URL."""
+        """Navigate to the configured Meta AI URL, recovering if a proxy fails."""
         self.logger.info("Navigating to %s", self.config.meta_ai_url)
-        self.page.goto(self.config.meta_ai_url, wait_until="domcontentloaded")
+        try:
+            self.page.goto(self.config.meta_ai_url, wait_until="domcontentloaded")
+        except Exception as exc:
+            err = str(exc)
+            proxy_err_tokens = (
+                "ERR_INVALID_AUTH_CREDENTIALS",
+                "ERR_PROXY_CONNECTION_FAILED",
+                "ERR_TUNNEL_CONNECTION_FAILED",
+                "ERR_SOCKS_CONNECTION_FAILED",
+                "ERR_CONNECTION_RESET",
+                "ERR_TIMED_OUT",
+            )
+            if (
+                self._proxy_bridge is not None
+                and self._proxy_bridge.proxy_enabled
+                and any(tok in err for tok in proxy_err_tokens)
+            ):
+                self.logger.warning(
+                    "Proxy failed during navigation (%s); disabling proxy bridge and retrying.",
+                    err.splitlines()[0],
+                )
+                self._proxy_bridge.proxy_enabled = False
+                self.page.goto(self.config.meta_ai_url, wait_until="domcontentloaded")
+                self._show_browser_toast("Proxy Error (407/Dead) - Direct", "#DC2626")
+                return
+            raise
 
     def accept_cookies_if_shown(self, page: Page | None = None, timeout_ms: int = 400) -> bool:
         """If Meta's cookie consent page is shown, scroll down and click 'Allow all cookies'."""
