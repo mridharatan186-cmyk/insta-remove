@@ -453,10 +453,14 @@ def check_proxy_live(
     if mode == "off":
         return False, "Select Network = Proxy, Free VPN, or WARP first."
 
-    if mode == "proxy":
+    if mode in {"proxy", "proxy+warp"}:
         upstream = parse_proxy_string(raw_proxy)
         if upstream is None:
             return False, "Invalid proxy format. Use host:port or host:port:user:pass."
+        if mode == "proxy+warp" and find_warp_cli():
+            w_status, _ = get_warp_status()
+            if w_status.lower() != "connected":
+                return False, f"WARP is {w_status}. Connect WARP first (or it will auto-connect on Run)."
     elif mode in {"free vpn", "vpn"}:
         upstream = fetch_free_vpn_proxy(vpn_region)
         if upstream is None:

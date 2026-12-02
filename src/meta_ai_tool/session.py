@@ -157,8 +157,8 @@ class MetaAISession:
         }
 
         net_mode = self.config.network_mode.strip().lower()
-        if net_mode in {"proxy", "vpn", "warp"}:
-            if net_mode == "proxy":
+        if net_mode in {"proxy", "vpn", "warp", "proxy+warp"}:
+            if net_mode in {"proxy", "proxy+warp"}:
                 upstream = parse_proxy_pool(self.config.proxy)
             elif net_mode == "vpn":
                 upstream = fetch_free_vpn_proxy(self.config.vpn_region)
@@ -360,7 +360,7 @@ class MetaAISession:
             new_up = resolve_warp_browser_proxy(exclude_labels=used_labels)
         elif net_mode == "vpn":
             new_up = fetch_free_vpn_proxy(self.config.vpn_region, exclude_labels=used_labels)
-        elif net_mode == "proxy":
+        elif net_mode in {"proxy", "proxy+warp"}:
             new_up = parse_proxy_pool(self.config.proxy, exclude_labels=used_labels)
         else:
             return False
@@ -614,10 +614,12 @@ class MetaAISession:
         self.logger.info("Filled 2FA code.")
 
         submit_next = (
-            self.page.get_by_role("button", name="Next").first,
-            self.page.locator('button:has-text("Next"), [role="button"]:has-text("Next")').first,
+            self.page.get_by_role("button", name="Continue").last,
+            self.page.get_by_role("button", name="Next").last,
+            self.page.locator('button:has-text("Continue"), [role="button"]:has-text("Continue")').last,
+            self.page.locator('button:has-text("Next"), [role="button"]:has-text("Next")').last,
         )
-        self._click_first_visible(submit_next, timeout_ms, "Next (2FA)")
+        self._click_first_visible(submit_next, timeout_ms, "Continue / Next (2FA)")
 
         # Check if Meta rejects the 2FA code with 'Incorrect login code'.
         bad_code = self._wait_first_visible(

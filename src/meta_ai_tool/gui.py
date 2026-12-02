@@ -332,9 +332,9 @@ class MetaAILauncherUI:
         ttk.Combobox(
             net_row,
             textvariable=self.network_mode_var,
-            values=("Off", "Proxy", "Free VPN", "WARP"),
+            values=("Off", "Proxy", "Free VPN", "WARP", "Proxy + WARP"),
             state="readonly",
-            width=10,
+            width=12,
         ).pack(side=tk.LEFT, padx=(0, 10))
 
         tk.Label(
@@ -888,7 +888,7 @@ class MetaAILauncherUI:
             self.threads_var.set(max(1, min(10, data["threads"])))
         if isinstance(data.get("hidden"), bool):
             self.hidden_var.set(data["hidden"])
-        if data.get("network_mode") in {"Off", "Proxy", "Free VPN", "WARP"}:
+        if data.get("network_mode") in {"Off", "Proxy", "Free VPN", "WARP", "Proxy + WARP"}:
             self.network_mode_var.set(str(data["network_mode"]))
         if data.get("proxy"):
             self.proxy_var.set(str(data["proxy"]))
@@ -1095,9 +1095,13 @@ class MetaAILauncherUI:
             args.extend(["--sheet-url", sheet_url])
 
         net_label = self.network_mode_var.get().strip().lower()
-        net_cli = {"off": "off", "proxy": "proxy", "free vpn": "vpn", "warp": "warp"}.get(
-            net_label, "off"
-        )
+        net_cli = {
+            "off": "off",
+            "proxy": "proxy",
+            "free vpn": "vpn",
+            "warp": "warp",
+            "proxy + warp": "proxy+warp",
+        }.get(net_label, "off")
         args.extend(["--network", net_cli])
         proxy_val = self.proxy_var.get().strip()
         if proxy_val:
@@ -1305,8 +1309,38 @@ class MetaAILauncherUI:
         self._set_running_ui(True)
         tag = f"#{idx + 1} {identifier}" if idx is not None else (identifier or "Single")
 
+        def _is_warp_enabled() -> bool:
+            return self.network_mode_var.get().strip().lower() in {"warp", "proxy + warp", "proxy+warp"}
+
+        def _connect_warp_for_login(reason: str = "login") -> None:
+            if not _is_warp_enabled() or not find_warp_cli():
+                return
+            self._status_queue.put(("badge", "WARP Connecting...", "#0284C7"))
+            cur_status, _ = get_warp_status()
+            if cur_status.lower() == "connected":
+                self._ui_queue.put(("log", f"[WARP] Reconnecting WARP for fresh IP ({reason})..."))
+                ok, msg = warp_reconnect()
+            else:
+                self._ui_queue.put(("log", f"[WARP] Connecting WARP ({reason})..."))
+                ok, msg = warp_connect()
+            status, _ = get_warp_status()
+            self.root.after(0, self._apply_warp_status_ui, status)
+            self._ui_queue.put(("log", f"[WARP] {'Connected: ' + msg if ok else 'Warning: ' + msg}"))
+
+        def _disconnect_warp_after_login(reason: str = "done") -> None:
+            if not _is_warp_enabled() or not find_warp_cli():
+                return
+            ok, msg = warp_disconnect()
+            status, _ = get_warp_status()
+            self.root.after(0, self._apply_warp_status_ui, status)
+            self._ui_queue.put(("log", f"[WARP] Disconnected ({reason}): {msg}" if ok else f"[WARP] Disconnect note: {msg}"))
+
         def run_single() -> None:
-            self._run_account_worker(idx, args, tag)
+            _connect_warp_for_login("single")
+            try:
+                self._run_account_worker(idx, args, tag)
+            finally:
+                _disconnect_warp_after_login("single")
             removed, remaining = self._run_ui_sync(self._prune_succeeded_accounts) or (0, len(self._accounts))
             if removed > 0:
                 self._ui_queue.put(("log", f"[Queue] Removed {removed} succeeded account ({remaining} remaining)."))
@@ -1374,7 +1408,36 @@ class MetaAILauncherUI:
                         except Exception:
                             pass
 
-            run_round(list(self._accounts))
+            warp_active = self.network_mode_var.get().strip().lower() in {"warp", "proxy + warp", "proxy+warp"} and bool(find_warp_cli())
+
+            def connect_warp_round(label: str) -> None:
+                if not warp_active:
+                    return
+                self._status_queue.put(("badge", "WARP Connecting...", "#0284C7"))
+                cur_status, _ = get_warp_status()
+                if cur_status.lower() == "connected":
+                    self._ui_queue.put(("log", f"[WARP] Reconnecting WARP for fresh IP ({label})..."))
+                    ok, msg = warp_reconnect()
+                else:
+                    self._ui_queue.put(("log", f"[WARP] Connecting WARP ({label})..."))
+                    ok, msg = warp_connect()
+                status, _ = get_warp_status()
+                self.root.after(0, self._apply_warp_status_ui, status)
+                self._ui_queue.put(("log", f"[WARP] {'Connected: ' + msg if ok else 'Warning: ' + msg}"))
+
+            def disconnect_warp_round(label: str) -> None:
+                if not warp_active:
+                    return
+                ok, msg = warp_disconnect()
+                status, _ = get_warp_status()
+                self.root.after(0, self._apply_warp_status_ui, status)
+                self._ui_queue.put(("log", f"[WARP] Disconnected after {label}: {msg}" if ok else f"[WARP] Disconnect note: {msg}"))
+
+            connect_warp_round("Round 1")
+            try:
+                run_round(list(self._accounts))
+            finally:
+                disconnect_warp_round("Round 1")
             removed, remaining = self._run_ui_sync(self._prune_succeeded_accounts) or (0, len(self._accounts))
             if removed > 0:
                 self._ui_queue.put(("log", f"[Queue] Removed {removed} succeeded account(s); {remaining} remaining."))
@@ -1383,16 +1446,7 @@ class MetaAILauncherUI:
                 for retry_round in range(1, 3):
                     if self._stop_requested or remaining == 0:
                         break
-                    if self.network_mode_var.get().strip().lower() == "warp" and find_warp_cli():
-                        self._status_queue.put(("badge", "WARP Rotating...", "#0284C7"))
-                        self._ui_queue.put(("log", f"[WARP] Reconnecting WARP for fresh IP before retry round {retry_round}..."))
-                        ok, msg = warp_reconnect()
-                        status, _ = get_warp_status()
-                        self.root.after(0, self._apply_warp_status_ui, status)
-                        self._ui_queue.put(
-                            ("log", f"[WARP] {'Reconnected: ' + msg if ok else 'Reconnect warning: ' + msg}")
-                        )
-
+                    connect_warp_round(f"Retry #{retry_round}")
                     self._ui_queue.put(("log", f"--- Auto-Retry Round {retry_round}: {remaining} failed account(s) ---"))
                     self._status_queue.put(("badge", f"Retry #{retry_round} ({remaining})", "#D97706"))
 
@@ -1403,8 +1457,12 @@ class MetaAILauncherUI:
 
                     retry_snapshot = self._run_ui_sync(_prep_retry) or []
                     if not retry_snapshot:
+                        disconnect_warp_round(f"Retry #{retry_round}")
                         break
-                    run_round(retry_snapshot)
+                    try:
+                        run_round(retry_snapshot)
+                    finally:
+                        disconnect_warp_round(f"Retry #{retry_round}")
                     removed, remaining = self._run_ui_sync(self._prune_succeeded_accounts) or (0, len(self._accounts))
                     if removed > 0:
                         self._ui_queue.put(
