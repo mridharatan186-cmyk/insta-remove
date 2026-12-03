@@ -605,26 +605,51 @@ class MetaAISession:
             return False
         return any(p.lower() in body for p in phrases)
 
-    def click_two_factor_next(self, timeout_ms: int = 8_000) -> bool:
+    def click_two_factor_next(self, timeout_ms: int = 12_000) -> bool:
         """Click 'Next' on the 'Confirm your Meta Account' 2FA method screen if shown."""
-        # Wait briefly if the password screen is still transitioning.
+        next_candidates = (
+            self.page.get_by_role("button", name="Next").last,
+            self.page.get_by_role("button", name="Next").first,
+            self.page.locator('button:has-text("Next"), [role="button"]:has-text("Next")').last,
+            self.page.locator('button:has-text("Next"), [role="button"]:has-text("Next")').first,
+        )
         deadline = time.monotonic() + (timeout_ms / 1000.0)
         while time.monotonic() < deadline:
             if self._page_has_any_text("save your login info", "authentication app", "enter the code", "login code", "6-digit"):
-                break
-            if self._page_has_any_text("confirm your meta account", "choose a way to confirm", "two-factor"):
-                for btn in (
-                    self.page.get_by_role("button", name="Next").first,
-                    self.page.locator('button:has-text("Next"), [role="button"]:has-text("Next")').first,
-                ):
+                # Note: 'Confirm your Meta Account' also contains 'authenticator app',
+                # so only break if 'confirm your meta account' is NOT on screen.
+                if not self._page_has_any_text("confirm your meta account", "two-factor method"):
+                    break
+            if self._page_has_any_text("confirm your meta account", "choose a way to confirm", "two-factor method", "two-factor"):
+                for btn in next_candidates:
                     try:
-                        if btn.is_visible():
-                            btn.click()
-                            self.logger.info("Clicked 'Next' on 2FA method screen.")
-                            return True
+                        if not btn.is_visible():
+                            continue
+                        for _ in range(10):
+                            try:
+                                if btn.is_enabled():
+                                    break
+                            except Exception:
+                                pass
+                            self.page.wait_for_timeout(100)
+                        for attempt in range(3):
+                            try:
+                                if attempt == 0:
+                                    btn.click()
+                                elif attempt == 1:
+                                    btn.click(force=True)
+                                else:
+                                    btn.evaluate("el => el.click()")
+                                self.logger.info("Clicked 'Next' on 2FA method screen (attempt %d).", attempt + 1)
+                            except Exception:
+                                pass
+                            self.page.wait_for_timeout(900)
+                            if not self._page_has_any_text("confirm your meta account", "two-factor method"):
+                                return True
+                        return True
                     except Exception:
                         continue
-            self.page.wait_for_timeout(300)
+            self.page.wait_for_timeout(250)
         self.logger.debug("2FA method 'Next' button not needed or not visible; skipping.")
         return False
 
